@@ -36,6 +36,7 @@ dependencies = [
     "torch>=2.8",
     "torch-einops-utils>=0.2.4",
     "tqdm",
+    "adam_atan2_pytorch",
     "x-transformers"
 ]
 
