@@ -474,7 +474,8 @@ def test_assoc_scan(
 
     assert torch.allclose(output[:, -1], second_half[:, -1], atol = 1e-5)
 
-def test_mem_state_detach():
+@pytest.mark.parametrize('learned_optimizer', (False, True))
+def test_mem_state_detach(learned_optimizer):
 
     mem = NeuralMemory(
         dim = 32,
@@ -482,6 +483,7 @@ def test_mem_state_detach():
         qk_rmsnorm = True,
         dim_head = 8,
         heads = 4,
+        learned_optimizer = learned_optimizer
     )
 
     seq = torch.randn(4, 64, 32)
@@ -493,3 +495,46 @@ def test_mem_state_detach():
         parallel_retrieved, state = mem(seq, state = state, store_mask = store_mask)
         state = mem_state_detach(state)
         parallel_retrieved.sum().backward()
+
+@pytest.mark.parametrize('custom_conv2d', (False, True))
+def test_learned_optimizer_e2e(custom_conv2d):
+    from einops import rearrange
+    from torch_einops_utils.shape import shape, is_shape
+
+    class Conv2dLearnedOptimizer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv2d(2, 1, kernel_size = 3, padding = 1)
+
+        def forward(self, surprise, update, state = None):
+            if not is_shape(update, 'bh n h w'):
+                return update, state
+
+            bh, n = shape(update, '[bh n] h w')
+            x = rearrange(torch.stack((surprise, update), dim = 2), 'bh n c h w -> (bh n) c h w')
+            delta = rearrange(self.conv(x), '(bh n) 1 h w -> bh n h w', bh = bh, n = n)
+            return update + delta, state
+
+    opt = Conv2dLearnedOptimizer() if custom_conv2d else True
+
+    transformer = MemoryAsContextTransformer(
+        num_tokens = 32,
+        dim = 16,
+        depth = 2,
+        segment_len = 8,
+        neural_memory_layers = (1,),
+        neural_memory_segment_len = 4,
+        neural_memory_batch_size = 8,
+        neural_memory_kwargs = dict(
+            dim_head = 8,
+            heads = 2,
+            learned_optimizer = opt
+        )
+    )
+
+    tokens = torch.randint(0, 32, (2, 17))
+    loss = transformer(tokens, return_loss = True)
+    loss.backward()
+
+    if custom_conv2d:
+        assert opt.conv.weight.grad is not None and opt.conv.weight.grad.abs().sum() > 0

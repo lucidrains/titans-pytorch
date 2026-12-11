@@ -26,7 +26,7 @@ import einx
 from einops import einsum, rearrange, repeat, reduce, pack, unpack
 from einops.layers.torch import Rearrange, Reduce
 
-from torch_einops_utils.shape import shape, size
+from torch_einops_utils.shape import shape, size, is_shape
 
 """
 ein notation:
@@ -52,7 +52,8 @@ NeuralMemState = namedtuple('NeuralMemState', [
     'cache_store_mask',
     'states',
     'updates',
-])
+    'opt_state',
+], defaults = (None,))
 
 def mem_state_detach(
     state: NeuralMemState
@@ -190,6 +191,83 @@ def newtonschulz5(
 
     return inv_pack(t)
 
+# factored learned optimizer (row / col gradient-to-update network)
+
+class FactoredLearnedOptimizer(Module):
+    def __init__(
+        self,
+        history_len = 3,
+        dim_hidden = 16,
+        init_scale = 0.1,
+        max_log_scale = 2.,
+        eps = 1e-6
+    ):
+        super().__init__()
+        self.history_len = history_len
+        self.max_log_scale = max_log_scale
+        self.eps = eps
+
+        self.log_scale = Parameter(tensor(init_scale).log())
+
+        num_terms = 2 * (history_len + 1)
+        dim_in = 2 * num_terms - 1
+
+        self.row_net = Sequential(Linear(dim_in, dim_hidden), nn.RMSNorm(dim_hidden, elementwise_affine = False), nn.SiLU())
+        self.col_net = Sequential(Linear(dim_in, dim_hidden), nn.RMSNorm(dim_hidden, elementwise_affine = False), nn.SiLU())
+
+        self.to_row_coeffs = Linear(dim_hidden, num_terms)
+        self.to_col_gain = Linear(dim_hidden, 1)
+        self.to_scale = Linear(dim_hidden * 2, 1)
+
+        for layer in (self.to_row_coeffs, self.to_col_gain, self.to_scale):
+            nn.init.zeros_(layer.weight)
+            nn.init.zeros_(layer.bias)
+
+    def forward(
+        self,
+        surprise,
+        update,
+        state = None,
+        eps = None
+    ):
+        if not is_shape(surprise, 'bh n r c'):
+            return update, state
+
+        eps = default(eps, self.eps)
+        k, max_log = self.history_len, self.max_log_scale
+        n = size(surprise, 'bh [n] r c')
+
+        # causal sliding history of (update, surprise) normalized by current rms
+
+        cur = stack((update, surprise))
+        full = cat((state, cur), dim = 2) if exists(state) else pad_at_dim(cur, (k, 0), dim = 2)
+        next_state = full[:, :, -k:] if k > 0 else None
+
+        rms = (cur.square().mean(dim = (-2, -1), keepdim = True) + eps).sqrt()
+        hist = stack([full[:, :, k - j : k - j + n] for j in range(k + 1)], dim = 1)
+        terms = rearrange(hist / rearrange(rms, 'two ... -> two 1 ...'), 'two h ... -> (two h) ...')
+
+        # factored row / col rms and alignment features
+
+        h_axes = []
+        for net, dim in ((self.row_net, -1), (self.col_net, -2)):
+            axis_rms = (terms.square().mean(dim = dim) + eps).sqrt()
+            axis_dot = (terms[1:] * terms[:1]).mean(dim = dim)
+            feat = rearrange(cat((axis_rms, axis_dot)), 'f ... -> ... f').asinh()
+            h_axes.append(net(feat))
+
+        h_row, h_col = h_axes
+
+        # per-row history mix, per-col gain, and global step scale
+
+        d = terms[0] + einsum(terms, self.to_row_coeffs(h_row), 't ... r c, ... r t -> ... r c')
+        d = d * rearrange((self.to_col_gain(h_col).tanh() * max_log).exp(), '... c 1 -> ... 1 c')
+
+        pooled = cat((h_row.mean(dim = -2), h_col.mean(dim = -2)), dim = -1)
+        scale = self.log_scale.exp() * rearrange((self.to_scale(pooled).tanh() * max_log).exp(), '... 1 -> ... 1 1')
+
+        return scale * d, next_state
+
 # multi head rmsnorm
 
 class MultiheadRMSNorm(Module):
@@ -293,6 +371,8 @@ class NeuralMemory(Module):
         init_decay_bias = None,
         accept_weight_residual = False,
         spectral_norm_surprises = False,
+        learned_optimizer: Module | bool = False,
+        learned_optimizer_kwargs: dict = dict(),
         gated_transition = False,
         mem_model_norm_add_residual = True,  # by default, layernorm output and add residual as proposed in TTT paper, but could be removed
         store_with_lookahead_value = False,  # Tianyu Zhao and Llion Jones - https://arxiv.org/abs/2601.00671 - they use the values from the next timestep for the gradients for storing, showing much better performance
@@ -511,6 +591,15 @@ class NeuralMemory(Module):
 
         self.spectral_norm_surprises = spectral_norm_surprises
 
+        # pluggable learned optimizer translating gradients -> parameter updates
+
+        if isinstance(learned_optimizer, Module):
+            self.learned_optimizer = learned_optimizer
+        elif learned_optimizer:
+            self.learned_optimizer = FactoredLearnedOptimizer(**learned_optimizer_kwargs)
+        else:
+            self.learned_optimizer = None
+
         # weight decay factor
 
         self.to_decay_factor = Sequential(
@@ -579,6 +668,7 @@ class NeuralMemory(Module):
         seq,
         weights: dict[str, Tensor] | None = None,
         past_state: tuple[dict[str, Tensor], dict[str, Tensor]] | None = None,
+        past_opt_state: dict | None = None,
         seq_index = 0,
         prev_weights = None,
         mask: Tensor | None = None,
@@ -754,7 +844,7 @@ class NeuralMemory(Module):
 
         if num_chunks == 0:
             updates = rearrange_dict_values(past_last_update, 'bh ... -> bh 1 ...')
-            next_store_state = NeuralMemState(next_seq_len_index, weights, remainder, remainder_mask, past_state, updates)
+            next_store_state = NeuralMemState(next_seq_len_index, weights, remainder, remainder_mask, past_state, updates, past_opt_state)
 
             output = (updates, next_store_state)
 
@@ -769,6 +859,8 @@ class NeuralMemory(Module):
 
         next_last_update = TensorDict()
         next_last_momentum = TensorDict()
+        next_opt_state = dict() if exists(self.learned_optimizer) else None
+        past_opt_state = default(past_opt_state, dict())
 
         for (param_name, surprise), (_, last_update) in zip(surprises.items(), past_last_update.items()):
 
@@ -808,6 +900,11 @@ class NeuralMemory(Module):
             if self.spectral_norm_surprises:
                 update = newtonschulz5(update)
 
+            # maybe learned optimizer (gradient -> parameter update)
+
+            if exists(self.learned_optimizer):
+                update, next_opt_state[param_name] = self.learned_optimizer(surprise, update, past_opt_state.get(param_name))
+
             # use associative scan again for learned forgetting (weight decay) - eq (13)
 
             update = self.assoc_scan(1. - decay_factor, update, prev = last_update, remove_prev = False)
@@ -819,7 +916,7 @@ class NeuralMemory(Module):
 
         next_state = (next_last_update, next_last_momentum)
 
-        next_store_state = NeuralMemState(next_seq_len_index, weights, remainder, remainder_mask, next_state, updates)
+        next_store_state = NeuralMemState(next_seq_len_index, weights, remainder, remainder_mask, next_state, updates, next_opt_state)
 
         # return updates to neural memory at all chunked timesteps + neural mem cache / state to be fed back
 
@@ -956,7 +1053,7 @@ class NeuralMemory(Module):
         if not exists(state):
             state = NeuralMemState(0, None, None, None, None, None)
 
-        seq_index, weights, cache_store_seq, cache_store_mask, past_state, updates = state
+        seq_index, weights, cache_store_seq, cache_store_mask, past_state, updates, opt_state = state
 
         # store
 
@@ -1038,6 +1135,7 @@ class NeuralMemory(Module):
                 weights,
                 seq_index = seq_index,
                 past_state = past_state,
+                past_opt_state = opt_state,
                 prev_weights = prev_weights,
                 mask = maybe_store_mask,
                 return_surprises = True
@@ -1046,6 +1144,7 @@ class NeuralMemory(Module):
             weights = next_neural_mem_state.weights
             seq_index = next_neural_mem_state.seq_index
             past_state = next_neural_mem_state.states
+            opt_state = next_neural_mem_state.opt_state
 
             updates = accum_updates(updates, next_updates)
 

@@ -1,6 +1,7 @@
 from titans_pytorch.neural_memory import (
     NeuralMemory,
     NeuralMemState,
+    FactoredLearnedOptimizer,
     mem_state_detach
 )
 
