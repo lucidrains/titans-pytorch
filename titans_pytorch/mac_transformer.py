@@ -874,12 +874,15 @@ class MemoryAsContextTransformer(Module):
 
             # handle kv cache length depending on local attention type
 
-            next_kv_caches = next_kv_caches[..., -attn_window_size:, :]
+            # sliding window attention keeps the last window of keys / values
+            # segmented (block diagonal) attention only keeps the positions of the current segment, which may be fewer than a window after a prompt longer than one segment
 
-            kv_cache_length = next_kv_caches.shape[-2]
-
-            if not self.sliding_window_attn and divisible_by(kv_cache_length, attn_window_size):
-                next_kv_caches = next_kv_caches[..., 0:0, :]
+            if self.sliding_window_attn:
+                next_kv_caches = next_kv_caches[..., -attn_window_size:, :]
+            else:
+                num_tokens_in_segment = (inference_seq_index + 1) % attn_window_size
+                kv_cache_length = next_kv_caches.shape[-2]
+                next_kv_caches = next_kv_caches[..., (kv_cache_length - num_tokens_in_segment):, :]
 
             next_cache = (
                 inference_seq_index + 1,
