@@ -671,6 +671,7 @@ class NeuralMemory(Module):
         past_opt_state: dict | None = None,
         seq_index = 0,
         prev_weights = None,
+        prev_weights_seq_index = 0,
         mask: Tensor | None = None,
         return_surprises = True
     ):
@@ -772,7 +773,9 @@ class NeuralMemory(Module):
 
         if exists(prev_weights) and num_chunks > 0:
 
-            start_index = math.ceil(seq_index / chunk_size)
+            # `prev_weights` may start partway into the sequence (cached decoding), at `prev_weights_seq_index`
+
+            start_index = math.ceil((seq_index - prev_weights_seq_index) / chunk_size)
             end_index = start_index + num_chunks
             prev_num_chunks = size(dict_first_value(prev_weights), 'b [n] ...')
 
@@ -1028,6 +1031,7 @@ class NeuralMemory(Module):
         state: NeuralMemState | None = None,
         detach_mem_state = False,
         prev_weights = None,
+        prev_weights_seq_index = 0,
         store_mask: Tensor | None = None,
         return_surprises = False,
         ttt_batch_size: int | None = None
@@ -1137,6 +1141,7 @@ class NeuralMemory(Module):
                 past_state = past_state,
                 past_opt_state = opt_state,
                 prev_weights = prev_weights,
+                prev_weights_seq_index = prev_weights_seq_index,
                 mask = maybe_store_mask,
                 return_surprises = True
             )
