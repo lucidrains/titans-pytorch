@@ -319,6 +319,57 @@ def test_mac_sampling(
 
     assert torch.allclose(sampled, sampled_with_cache)
 
+@pytest.mark.parametrize('sliding', (False, True))
+@pytest.mark.parametrize('longterm_mems', (0, 4))
+@pytest.mark.parametrize('prompt_len', (33, 50))
+@torch_default_dtype(torch.float64)
+def test_mac_cached_decoding_prompt_longer_than_segment(
+    sliding,
+    longterm_mems,
+    prompt_len
+):
+    transformer = MemoryAsContextTransformer(
+        num_tokens = 256,
+        dim = 16,
+        depth = 2,
+        segment_len = 16,
+        num_persist_mem_tokens = 4,
+        num_longterm_mem_tokens = longterm_mems,
+        sliding_window_attn = sliding,
+        neural_memory_layers = (),
+        neural_mem_gate_attn_output = False
+    )
+
+    transformer.eval()
+
+    seq_len = prompt_len + 20
+    seq = torch.randint(0, 256, (1, seq_len))
+
+    full_logits = transformer(seq)
+
+    # prefill with the prompt, then decode one token at a time with the cache, as `sample` does
+
+    seq_len_with_mem = transformer.seq_len_with_longterm_mem(seq_len)
+    axial_dims = transformer.axial_pos_emb.maybe_derive_outer_dim(seq_len_with_mem, (transformer.neural_memory_segment_len,))
+    factorized_pos_emb = transformer.axial_pos_emb(axial_dims, return_factorized = True)
+
+    cache = None
+    cached_logits = []
+    curr_len = prompt_len
+
+    while curr_len <= seq_len:
+        logits, cache = transformer(seq[:, :curr_len], cache = cache, return_cache = True, disable_flex_attn = True, factorized_pos_emb = factorized_pos_emb)
+
+        if not exists(logits):
+            continue
+
+        cached_logits.append(logits[:, -1])
+        curr_len += 1
+
+    cached_logits = torch.stack(cached_logits, dim = 1)
+
+    assert torch.allclose(full_logits[:, (prompt_len - 1):], cached_logits, atol = 1e-5)
+
 @pytest.mark.parametrize('prompt_len', (4, 16, 33, 65))
 def test_mac_sampling_with_weight_residual(prompt_len):
 
