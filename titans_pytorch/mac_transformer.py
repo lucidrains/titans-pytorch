@@ -774,6 +774,7 @@ class MemoryAsContextTransformer(Module):
         # neural mem weight residual
 
         mem_weight_residual = None
+        mem_weight_residual_seq_index = 0
 
         # layers for the neural mem to select the qkv inputs from
 
@@ -812,14 +813,20 @@ class MemoryAsContextTransformer(Module):
 
                     qkv_mem_input = einsum(layers_to_choose_from, selected, 'l b n d, v b n l -> v b n d')
 
+                neural_mem_cache = next(neural_mem_caches, None)
+
                 retrieved, next_neural_mem_cache = mem.forward(
                     qkv_mem_input,
-                    state = next(neural_mem_caches, None),
-                    prev_weights = mem_weight_residual
+                    state = neural_mem_cache,
+                    prev_weights = mem_weight_residual,
+                    prev_weights_seq_index = mem_weight_residual_seq_index
                 )
 
                 if self.neural_mem_weight_residual:
+                    # the updates only cover the chunks stored in this forward, which begin at the incoming cache's sequence index
+
                     mem_weight_residual = next_neural_mem_cache.updates
+                    mem_weight_residual_seq_index = neural_mem_cache.seq_index if exists(neural_mem_cache) else 0
 
                 if self.gate_attn_output:
                     attn_out_gates = retrieved.sigmoid()

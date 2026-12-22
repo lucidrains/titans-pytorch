@@ -339,6 +339,49 @@ def test_mac_sampling_with_weight_residual(prompt_len):
 
     assert sampled.shape == (1, 65)
 
+@pytest.mark.parametrize('num_longterm_mem_tokens', (0, 4))
+@torch_default_dtype(torch.float64)
+def test_mac_cached_decoding_with_weight_residual(num_longterm_mem_tokens):
+    transformer = MemoryAsContextTransformer(
+        num_tokens = 256,
+        dim = 16,
+        depth = 3,
+        segment_len = 8,
+        num_persist_mem_tokens = 4,
+        num_longterm_mem_tokens = num_longterm_mem_tokens,
+        neural_mem_weight_residual = True,
+        neural_mem_gate_attn_output = False,
+    )
+    transformer.eval()
+
+    # prompt shorter than one segment, decode across several neural memory chunks
+
+    prompt_len, seq_len = 4, 40
+    seq = torch.randint(0, 256, (1, seq_len))
+
+    full_logits = transformer(seq)
+
+    seq_len_with_mem = transformer.seq_len_with_longterm_mem(seq_len)
+    axial_dims = transformer.axial_pos_emb.maybe_derive_outer_dim(seq_len_with_mem, (transformer.neural_memory_segment_len,))
+    factorized_pos_emb = transformer.axial_pos_emb(axial_dims, return_factorized = True)
+
+    cache = None
+    cached_logits = []
+    curr_len = prompt_len
+
+    while curr_len <= seq_len:
+        logits, cache = transformer(seq[:, :curr_len], cache = cache, return_cache = True, disable_flex_attn = True, factorized_pos_emb = factorized_pos_emb)
+
+        if not exists(logits):
+            continue
+
+        cached_logits.append(logits[:, -1])
+        curr_len += 1
+
+    cached_logits = torch.stack(cached_logits, dim = 1)
+
+    assert torch.allclose(full_logits[:, (prompt_len - 1):], cached_logits, atol = 1e-5)
+
 def test_mac_neural_mem_state_equivalence():
     transformer = MemoryAsContextTransformer(
         num_tokens = 256,
