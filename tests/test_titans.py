@@ -533,8 +533,23 @@ def test_learned_optimizer_e2e(custom_conv2d):
     )
 
     tokens = torch.randint(0, 32, (2, 17))
+
+    if not custom_conv2d:
+        mem = transformer.layers[0][4]
+        opt_module = mem.learned_optimizer
+
+        with torch.no_grad():
+            logits_with_opt = transformer(tokens)
+            mem.learned_optimizer = None
+            logits_without_opt = transformer(tokens)
+            mem.learned_optimizer = opt_module
+
+        assert torch.allclose(logits_with_opt, logits_without_opt, atol = 1e-6)
+
     loss = transformer(tokens, return_loss = True)
     loss.backward()
 
     if custom_conv2d:
         assert opt.conv.weight.grad is not None and opt.conv.weight.grad.abs().sum() > 0
+    else:
+        assert any(exists(p.grad) and p.grad.abs().sum() > 0 for p in opt_module.parameters())

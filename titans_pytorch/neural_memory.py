@@ -26,6 +26,7 @@ import einx
 from einops import einsum, rearrange, repeat, reduce, pack, unpack
 from einops.layers.torch import Rearrange, Reduce
 
+from torch_einops_utils import pad_left_at_dim, slice_right_at_dim
 from torch_einops_utils.shape import shape, size, is_shape
 
 """
@@ -193,35 +194,53 @@ def newtonschulz5(
 
 # factored learned optimizer (row / col gradient-to-update network)
 
+def ZeroLinear(dim_in, dim_out):
+    linear = Linear(dim_in, dim_out)
+    nn.init.zeros_(linear.weight)
+    nn.init.zeros_(linear.bias)
+    return linear
+
 class FactoredLearnedOptimizer(Module):
     def __init__(
         self,
         history_len = 3,
         dim_hidden = 16,
-        init_scale = 0.1,
         max_log_scale = 2.,
         eps = 1e-6
     ):
         super().__init__()
+        assert history_len >= 0
+
         self.history_len = history_len
         self.max_log_scale = max_log_scale
         self.eps = eps
 
-        self.log_scale = Parameter(tensor(init_scale).log())
+        self.log_scale = Parameter(tensor(0.))
 
         num_terms = 2 * (history_len + 1)
         dim_in = 2 * num_terms - 1
 
-        self.row_net = Sequential(Linear(dim_in, dim_hidden), nn.RMSNorm(dim_hidden, elementwise_affine = False), nn.SiLU())
-        self.col_net = Sequential(Linear(dim_in, dim_hidden), nn.RMSNorm(dim_hidden, elementwise_affine = False), nn.SiLU())
+        def make_axis_net():
+            return Sequential(
+                Linear(dim_in, dim_hidden),
+                nn.RMSNorm(dim_hidden, elementwise_affine = False),
+                nn.SiLU()
+            )
 
-        self.to_row_coeffs = Linear(dim_hidden, num_terms)
-        self.to_col_gain = Linear(dim_hidden, 1)
-        self.to_scale = Linear(dim_hidden * 2, 1)
+        self.to_row_hidden = make_axis_net()
+        self.to_col_hidden = make_axis_net()
 
-        for layer in (self.to_row_coeffs, self.to_col_gain, self.to_scale):
-            nn.init.zeros_(layer.weight)
-            nn.init.zeros_(layer.bias)
+        self.to_row_coeffs = ZeroLinear(dim_hidden, num_terms)
+
+        self.to_col_gain = Sequential(
+            ZeroLinear(dim_hidden, 1),
+            Rearrange('... c 1 -> ... 1 c')
+        )
+
+        self.to_step_scale = Sequential(
+            ZeroLinear(dim_hidden * 2, 1),
+            Rearrange('... 1 -> ... 1 1')
+        )
 
     def forward(
         self,
@@ -234,39 +253,50 @@ class FactoredLearnedOptimizer(Module):
             return update, state
 
         eps = default(eps, self.eps)
-        k, max_log = self.history_len, self.max_log_scale
-        n = size(surprise, 'bh [n] r c')
+        eps_sq = max(eps ** 2, torch.finfo(surprise.dtype).tiny)
+        history_len, max_log_scale = self.history_len, self.max_log_scale
 
-        # causal sliding history of (update, surprise) normalized by current rms
+        # causal sliding history of (update, surprise)
 
-        cur = stack((update, surprise))
-        full = cat((state, cur), dim = 2) if exists(state) else pad_at_dim(cur, (k, 0), dim = 2)
-        next_state = full[:, :, -k:] if k > 0 else None
+        current = stack((update, surprise))
+        full_history = cat((state, current), dim = 2) if exists(state) else pad_left_at_dim(current, history_len, dim = 2)
+        next_state = slice_right_at_dim(full_history, history_len, dim = 2) if history_len > 0 else None
 
-        rms = (cur.square().mean(dim = (-2, -1), keepdim = True) + eps).sqrt()
-        hist = stack([full[:, :, k - j : k - j + n] for j in range(k + 1)], dim = 1)
-        terms = rearrange(hist / rearrange(rms, 'two ... -> two 1 ...'), 'two h ... -> (two h) ...')
+        window = full_history.unfold(2, history_len + 1, 1).flip(-1)
+        window_rms = (reduce(window.square(), 'two bh n r c h -> two bh n 1 1 1', 'mean') + eps_sq).sqrt()
+        update_rms = (reduce(update.square(), 'bh n r c -> bh n 1 1', 'mean') + eps_sq).sqrt()
+
+        terms = rearrange(window / window_rms, 'two bh n r c h -> (two h) bh n r c')
 
         # factored row / col rms and alignment features
 
-        h_axes = []
-        for net, dim in ((self.row_net, -1), (self.col_net, -2)):
-            axis_rms = (terms.square().mean(dim = dim) + eps).sqrt()
-            axis_dot = (terms[1:] * terms[:1]).mean(dim = dim)
-            feat = rearrange(cat((axis_rms, axis_dot)), 'f ... -> ... f').asinh()
-            h_axes.append(net(feat))
+        def encode_axis(net, dim):
+            axis_rms = (terms.square().mean(dim = dim) + eps_sq).sqrt()
+            axis_alignment = (terms[1:] * terms[:1]).mean(dim = dim)
+            features = rearrange(cat((axis_rms, axis_alignment), dim = 0), 'f ... -> ... f').asinh()
+            return net(features)
 
-        h_row, h_col = h_axes
+        row_hidden = encode_axis(self.to_row_hidden, dim = -1)
+        col_hidden = encode_axis(self.to_col_hidden, dim = -2)
 
         # per-row history mix, per-col gain, and global step scale
 
-        d = terms[0] + einsum(terms, self.to_row_coeffs(h_row), 't ... r c, ... r t -> ... r c')
-        d = d * rearrange((self.to_col_gain(h_col).tanh() * max_log).exp(), '... c 1 -> ... 1 c')
+        row_coeffs = self.to_row_coeffs(row_hidden)
+        update_delta = einsum(terms, row_coeffs, 't ... r c, ... r t -> ... r c') * update_rms
 
-        pooled = cat((h_row.mean(dim = -2), h_col.mean(dim = -2)), dim = -1)
-        scale = self.log_scale.exp() * rearrange((self.to_scale(pooled).tanh() * max_log).exp(), '... 1 -> ... 1 1')
+        col_gain = (self.to_col_gain(col_hidden).tanh() * max_log_scale).exp()
 
-        return scale * d, next_state
+        pooled = cat((
+            reduce(row_hidden, '... r d -> ... d', 'mean'),
+            reduce(col_hidden, '... c d -> ... d', 'mean')
+        ), dim = -1)
+
+        step_scale = (self.to_step_scale(pooled).tanh() * max_log_scale).exp()
+        scale = self.log_scale.exp() * step_scale
+
+        out = (update + update_delta) * col_gain * scale
+
+        return out, next_state
 
 # multi head rmsnorm
 
@@ -593,12 +623,10 @@ class NeuralMemory(Module):
 
         # pluggable learned optimizer translating gradients -> parameter updates
 
-        if isinstance(learned_optimizer, Module):
-            self.learned_optimizer = learned_optimizer
-        elif learned_optimizer:
-            self.learned_optimizer = FactoredLearnedOptimizer(**learned_optimizer_kwargs)
-        else:
-            self.learned_optimizer = None
+        if isinstance(learned_optimizer, bool):
+            learned_optimizer = FactoredLearnedOptimizer(**learned_optimizer_kwargs) if learned_optimizer else None
+
+        self.learned_optimizer = learned_optimizer
 
         # weight decay factor
 
