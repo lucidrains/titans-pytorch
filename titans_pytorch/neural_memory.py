@@ -145,8 +145,7 @@ def Sequential(*modules):
 # softclamping gradients
 
 def softclamp_max(t, max_value):
-    half_max_value = max_value / 2
-    return ((t / half_max_value).tanh() * half_max_value) + half_max_value
+    return (t / max_value).tanh() * max_value
 
 def softclamp_grad_norm(t, max_value):
     if is_empty_tensor(t):
