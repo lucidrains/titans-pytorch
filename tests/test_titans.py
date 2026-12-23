@@ -6,6 +6,7 @@ from torch import nn
 import pytest
 from titans_pytorch import NeuralMemory, mem_state_detach
 from titans_pytorch.mac_transformer import flex_attention, SegmentedAttention, MemoryAsContextTransformer
+from titans_pytorch.neural_memory import softclamp_grad_norm
 
 # functions
 
@@ -156,6 +157,19 @@ def test_return_surprises():
     _, _, (surprises, adaptive_lr) = mem(seq, return_surprises = True)
 
     assert all([t.shape == (4, 4, 64) for t in (surprises, adaptive_lr)])
+
+def test_softclamp_grad_norm_does_not_amplify():
+
+    norms = torch.tensor((1e-6, 0.1, 1., 10.), dtype = torch.float64)
+    units = nn.functional.normalize(torch.randn(4, 1, 8, dtype = torch.float64), dim = -1)
+    grads = units * norms[:, None, None]
+
+    out = softclamp_grad_norm(grads, 2.)
+    out_norms = out.norm(dim = -1).flatten()
+
+    assert (out_norms <= norms.clamp(max = 2.) * (1. + 1e-6)).all()
+    assert torch.allclose(out[0], grads[0], rtol = 1e-6, atol = 0.)
+    assert torch.allclose(nn.functional.normalize(out, dim = -1), units)
 
 @pytest.mark.parametrize('learned_momentum_combine', (False, True))
 @pytest.mark.parametrize('learned_combine_include_zeroth', (False, True))
