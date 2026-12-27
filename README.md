@@ -62,6 +62,28 @@ loss.backward()
 sampled = transformer.sample(token_ids[:, :4], 512)
 ```
 
+### Continuing a partial storage chunk
+
+Memory is stored in complete chunks of `mem.store_chunk_size` tokens. A shorter call still retrieves outputs, but buffers its storage tokens in the returned state's `cache_store_segment`. Pass that state into the next call to complete the chunk. Calls without a state start fresh.
+
+```python
+import torch
+from titans_pytorch import NeuralMemory
+
+mem = NeuralMemory(dim = 32, chunk_size = 4)
+seq = torch.randn(1, 4, 32)
+
+_, state = mem(seq[:, :2])
+assert state.seq_index == 0
+assert state.cache_store_segment.shape[-2] == 2
+
+_, state = mem(seq[:, 2:], state = state)
+assert state.seq_index == 4
+assert state.cache_store_segment.shape[-2] == 0
+```
+
+The latest fast weights are in `state.states[0]`; storage updates do not overwrite the learned module parameters. `state.weights` is the anchor used to compute storage gradients. Storage does not advance that anchor with the default `batch_size = None`. Setting `batch_size` advances it at storage-token batch boundaries; this size must be a multiple of the storage chunk size and is separate from the input tensor's batch dimension.
+
 ## Experiments
 
 ```bash
